@@ -1,3 +1,4 @@
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <new>
@@ -11,6 +12,7 @@
 #include "hsmsg_test.hpp"
 
 using hsmsg::ring::SpscRing;
+using D = SpscRing::DropResult;
 
 namespace {
 
@@ -154,10 +156,10 @@ HSMSG_TEST(drop_oldest_basic) {
   SpscRing prod, cons;
   HSMSG_CHECK(prod.init(m.raw, 256));
   HSMSG_CHECK(cons.attach(m.raw));
-  HSMSG_CHECK(!prod.drop_oldest());  // empty
+  HSMSG_CHECK(prod.drop_oldest() == D::Empty);
   for (int i = 0; i < 4; ++i) HSMSG_CHECK(put(prod, 64, 1, static_cast<std::uint8_t>(i)));
   HSMSG_CHECK(prod.try_claim(64) == nullptr);  // full
-  HSMSG_CHECK(prod.drop_oldest());
+  HSMSG_CHECK(prod.drop_oldest() == D::Dropped);
   // Space is reclaimed once the consumer applies the skip at its next peek.
   HSMSG_CHECK(prod.try_claim(64) == nullptr);
   std::uint32_t t;
@@ -187,10 +189,14 @@ HSMSG_TEST(drop_oldest_over_padding_and_repeated) {
   HSMSG_CHECK(put(prod, 80, 1, 3));  // padding + rec3
   HSMSG_CHECK(put(prod, 80, 1, 4));
   HSMSG_CHECK(prod.try_claim(80) == nullptr);
-  HSMSG_CHECK(prod.drop_oldest());  // drops padding + rec3
-  HSMSG_CHECK(prod.drop_oldest());  // drops rec4 before the consumer reacts
-  HSMSG_CHECK(!prod.drop_oldest()); // nothing left
+  HSMSG_CHECK(prod.drop_oldest() == D::Dropped);  // drops padding + rec3
+  HSMSG_CHECK(prod.drop_oldest() == D::Pending);  // consumer has not reacted
+  HSMSG_CHECK(cons.peek().size() == 80);          // applies skip, sees rec4
+  HSMSG_CHECK(prod.drop_oldest() == D::Dropped);  // drops rec4 (peeked, unreleased)
+  HSMSG_CHECK(prod.drop_oldest() == D::Pending);
+  cons.release();
   HSMSG_CHECK(cons.peek().empty());
+  HSMSG_CHECK(prod.drop_oldest() == D::Empty);
   HSMSG_CHECK(put(prod, 80, 1, 6));
   HSMSG_CHECK_EQ(get(cons, &t, &fill), 80);
   HSMSG_CHECK_EQ(fill, 6);
@@ -209,7 +215,7 @@ HSMSG_TEST(drop_oldest_keeps_order_with_wrap) {
   for (int i = 0; i < 500; ++i) {
     const std::uint32_t total = 24 + (i % 4) * 8;
     while (!put(prod, total, 1, next_in)) {
-      HSMSG_CHECK(prod.drop_oldest());
+      HSMSG_CHECK(prod.drop_oldest() != D::Empty);
       auto s = cons.peek();  // consumer reaction applies the skip
       if (!s.empty()) {
         // Oldest surviving record: fill must be >= everything dropped, in order.
@@ -270,6 +276,82 @@ HSMSG_TEST(two_threads_1m_records) {
   }
   tp.join();
   HSMSG_CHECK_EQ(expect, N);
+}
+
+HSMSG_TEST(drop_oldest_pending_drops_exactly_one) {
+  Mem m(256);
+  SpscRing prod, cons;
+  HSMSG_CHECK(prod.init(m.raw, 256));
+  HSMSG_CHECK(cons.attach(m.raw));
+  for (int i = 0; i < 4; ++i) HSMSG_CHECK(put(prod, 64, 1, static_cast<std::uint8_t>(i)));
+  HSMSG_CHECK(prod.try_claim(64) == nullptr);
+  HSMSG_CHECK(prod.drop_oldest() == D::Dropped);
+  for (int i = 0; i < 10; ++i) {  // consumer idle: never drops more
+    HSMSG_CHECK(prod.try_claim(64) == nullptr);
+    HSMSG_CHECK(prod.drop_oldest() == D::Pending);
+  }
+  std::uint32_t t;
+  std::uint8_t fill;
+  HSMSG_CHECK_EQ(get(cons, &t, &fill), 64);  // peek()+release()
+  HSMSG_CHECK_EQ(fill, 1);                   // exactly record 0 missing
+  HSMSG_CHECK(put(prod, 64, 1, 4));
+  for (int expect : {2, 3, 4}) {
+    HSMSG_CHECK_EQ(get(cons, &t, &fill), 64);
+    HSMSG_CHECK_EQ(fill, expect);
+  }
+  HSMSG_CHECK(cons.peek().empty());
+}
+
+HSMSG_TEST(two_threads_drop_oldest_stress) {
+  constexpr std::uint32_t N = 500'000;
+  Mem m(1 << 12);
+  SpscRing prod, cons;
+  HSMSG_CHECK(prod.init(m.raw, 1 << 12));
+  HSMSG_CHECK(cons.attach(m.raw));
+  std::atomic<bool> done{false};
+  std::thread tp([&] {
+    for (std::uint32_t i = 0; i < N; ++i) {
+      const std::uint32_t total = 16 + (i % 7) * 8;
+      std::byte* p;
+      while (!(p = prod.try_claim(total))) {
+        if (prod.drop_oldest() == D::Empty) continue;
+        hsmsg::platform::cpu_relax();
+      }
+      const std::uint32_t type = 1;
+      std::memcpy(p + 4, &type, 4);
+      std::memcpy(p + kHdr, &i, 4);
+      for (std::uint32_t k = 12; k < total; ++k) p[k] = static_cast<std::byte>(i + k);
+      prod.commit();
+    }
+    done.store(true, std::memory_order_release);
+  });
+  std::uint64_t got = 0;
+  std::int64_t last = -1;
+  bool ok = true;
+  for (;;) {
+    auto s = cons.peek();
+    if (s.empty()) {
+      if (done.load(std::memory_order_acquire) && cons.peek().empty()) break;
+      hsmsg::platform::cpu_relax();
+      continue;
+    }
+    std::uint32_t seq;
+    std::memcpy(&seq, s.data() + kHdr, 4);
+    if (static_cast<std::int64_t>(seq) <= last || s.size() != 16 + (seq % 7) * 8) ok = false;
+    for (std::size_t k = 12; k < s.size(); ++k)
+      if (s[k] != static_cast<std::byte>(seq + k)) ok = false;
+    last = seq;
+    ++got;
+    cons.release();
+    if (!ok) break;
+  }
+  if (!ok) {
+    HSMSG_CHECK(false && "order/payload violation");
+    std::exit(1);
+  }
+  tp.join();
+  HSMSG_CHECK(got > 0);
+  HSMSG_CHECK_EQ(last, N - 1);  // newest record always survives
 }
 
 HSMSG_TEST_MAIN()

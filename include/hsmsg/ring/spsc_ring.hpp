@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <new>
 #include <span>
 
 #include "hsmsg/platform/cache_line.hpp"
@@ -38,6 +39,9 @@ class SpscRing {
   static constexpr std::size_t slot =
       platform::cache_line >= 128 ? platform::cache_line : 2 * platform::cache_line;
   static constexpr std::size_t min_capacity = 64;
+  static constexpr std::size_t max_capacity = std::size_t{1} << 32;  // len is u32
+
+  enum class DropResult { Dropped, Pending, Empty };
 
   static constexpr std::size_t required_bytes(std::size_t capacity_pow2) noexcept {
     return sizeof(Control) + capacity_pow2;
@@ -47,7 +51,7 @@ class SpscRing {
   // Returns false if capacity is not a power of two >= 64 or mem is misaligned.
   bool init(void* mem, std::size_t capacity) noexcept {
     if (!mem || !std::has_single_bit(capacity) || capacity < min_capacity ||
-        capacity > (std::size_t{1} << 40) ||
+        capacity > max_capacity ||
         reinterpret_cast<std::uintptr_t>(mem) % slot != 0)
       return false;
     auto* c = new (mem) Control;
@@ -65,7 +69,9 @@ class SpscRing {
   bool attach(void* mem) noexcept {
     if (!mem || reinterpret_cast<std::uintptr_t>(mem) % slot != 0) return false;
     auto* c = static_cast<Control*>(mem);
-    if (!std::has_single_bit(c->capacity) || c->capacity < min_capacity) return false;
+    if (!std::has_single_bit(c->capacity) || c->capacity < min_capacity ||
+        c->capacity > max_capacity)
+      return false;
     return bind(mem);
   }
 
@@ -104,20 +110,30 @@ class SpscRing {
     ctrl_->head.store(head_, std::memory_order_release);
   }
 
-  // Drops the oldest committed, unconsumed record (plus any padding in front
-  // of it). Returns false if there is nothing to drop. The producer only
-  // PUBLISHES `skip_to`; the consumer applies it at its next peek() and only
-  // then advances tail, so the space becomes claimable after that peek() (the
-  // producer never reuses memory the consumer may still be reading). Records
-  // are committed-and-immutable until the consumer passes them, so reading
-  // their len here is safe. May be called repeatedly before the consumer
-  // reacts; each call drops one more record.
-  bool drop_oldest() noexcept {
+  // DropOldest support. Drops the oldest committed, unconsumed record (plus any
+  // padding in front of it) by PUBLISHING `skip_to`; the consumer applies it at
+  // its next peek() and only then advances tail, so the space becomes
+  // claimable after that peek() (memory the consumer may be reading is never
+  // reused). Records are committed-and-immutable until the consumer passes
+  // them, so reading their len here is safe.
+  //   Dropped: one record was dropped; retry try_claim (it may still fail until
+  //            the consumer reacts).
+  //   Pending: a previous drop has not been applied by the consumer yet; NOTHING
+  //            was dropped. Retry try_claim, do not drop more.
+  //   Empty:   no committed record to drop (the claim can never succeed by
+  //            dropping, e.g. a record held by the consumer fills the ring).
+  // Intended loop (bound the retries as appropriate):
+  //   while (!(p = try_claim(n))) {
+  //     if (drop_oldest() == DropResult::Empty) fail();
+  //     platform::cpu_relax();   // Dropped or Pending: wait for the consumer
+  //   }
+  // One full-ring event therefore costs at most one old record.
+  DropResult drop_oldest() noexcept {
     std::uint64_t pos = ctrl_->tail.load(std::memory_order_acquire);
     cached_tail_ = pos;
-    if (last_skip_ > pos) pos = last_skip_;
+    if (last_skip_ > pos) return DropResult::Pending;
     for (;;) {
-      if (pos >= head_) return false;  // head_ is the producer's own value
+      if (pos >= head_) return DropResult::Empty;  // head_ is our own value
       std::uint32_t len, type;
       const std::byte* r = data_ + (pos & mask_);
       std::memcpy(&len, r, 4);
@@ -127,7 +143,7 @@ class SpscRing {
     }
     last_skip_ = pos;
     ctrl_->skip_to.store(pos, std::memory_order_release);
-    return true;
+    return DropResult::Dropped;
   }
 
   // ---- consumer ----------------------------------------------------------
