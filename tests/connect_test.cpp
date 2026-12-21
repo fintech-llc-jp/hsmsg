@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <variant>
 
@@ -195,6 +196,119 @@ HSMSG_TEST(open_tcp_pair_ping_pong) {
   AnyTransport c = open(uri, Side::Client, kSchema, kVer);
   HSMSG_CHECK(std::holds_alternative<tcp::TcpDuplex>(c));
   const bool cli_ok = client_roundtrip(std::move(c), 20);
+  srv.join();
+  HSMSG_CHECK(cli_ok);
+  HSMSG_CHECK(srv_ok);
+}
+
+HSMSG_TEST(open_options_defaults) {
+  const OpenOptions o;
+  HSMSG_CHECK(o.timeout == std::chrono::seconds(30));
+  HSMSG_CHECK(o.policy == shm::FullPolicy::Block);
+  HSMSG_CHECK(o.shm.drop_wait == std::chrono::nanoseconds(0));
+}
+
+HSMSG_TEST(open_shm_passes_policy_and_shm_options) {
+  const std::string name = seg_name("hse");
+  cleanup(name);
+  const std::string uri = "shm://" + name + "?ring=4096";
+  OpenOptions o;
+  o.policy = shm::FullPolicy::Fail;
+  o.shm.drop_wait = std::chrono::milliseconds(3);
+  o.shm.block_timeout = std::chrono::milliseconds(4);
+  AnyTransport s = open(uri, Side::Server, kSchema, kVer, o);
+  o.policy = shm::FullPolicy::DropOldest;
+  AnyTransport c = open(uri, Side::Client, kSchema, kVer, o);
+  auto* ss = std::get_if<shm::ShmDuplex>(&s);
+  auto* cs = std::get_if<shm::ShmDuplex>(&c);
+  HSMSG_CHECK(ss && cs);
+  if (ss && cs) {
+    HSMSG_CHECK(ss->full_policy() == shm::FullPolicy::Fail);
+    HSMSG_CHECK(cs->full_policy() == shm::FullPolicy::DropOldest);
+    HSMSG_CHECK(ss->options().drop_wait == std::chrono::milliseconds(3));
+    HSMSG_CHECK(cs->options().block_timeout == std::chrono::milliseconds(4));
+  }
+  // Default open() keeps the old behaviour (Block).
+  const std::string name2 = seg_name("hsf");
+  cleanup(name2);
+  AnyTransport d = open("shm://" + name2 + "?ring=4096", Side::Server, kSchema, kVer);
+  HSMSG_CHECK(std::get<shm::ShmDuplex>(d).full_policy() == shm::FullPolicy::Block);
+  cleanup(name);
+  cleanup(name2);
+}
+
+HSMSG_TEST(open_shm_client_timeout_is_passed_through) {
+  const std::string name = seg_name("hsg");
+  cleanup(name);
+  OpenOptions o;
+  o.timeout = std::chrono::milliseconds(20);
+  const auto t0 = std::chrono::steady_clock::now();
+  bool threw = false;
+  try {
+    (void)open("shm://" + name, Side::Client, kSchema, kVer, o);
+  } catch (const std::exception&) {
+    threw = true;
+  }
+  const auto el = std::chrono::steady_clock::now() - t0;
+  HSMSG_CHECK(threw);
+  HSMSG_CHECK(el >= std::chrono::milliseconds(20));
+  HSMSG_CHECK(el < std::chrono::milliseconds(900));  // old fixed bound was 1 s
+}
+
+HSMSG_TEST(open_tcp_timeout_is_passed_through) {
+  // A port with no listener: find one by binding an ephemeral port, then close it.
+  std::uint16_t port = 0;
+  {
+    tcp::TcpListener lis("127.0.0.1", 0);
+    port = lis.port();
+  }
+  const std::string uri = "tcp://127.0.0.1:" + std::to_string(port);
+  OpenOptions o;
+  o.timeout = std::chrono::milliseconds(50);
+  // Client to a closed port: fails (refused) well within the timeout.
+  auto t0 = std::chrono::steady_clock::now();
+  bool threw = false;
+  try {
+    (void)open(uri, Side::Client, kSchema, kVer, o);
+  } catch (const std::exception&) {
+    threw = true;
+  }
+  HSMSG_CHECK(threw);
+  HSMSG_CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(1));
+  // Server with nobody connecting: gives up after ~timeout (old fixed 2 s).
+  t0 = std::chrono::steady_clock::now();
+  threw = false;
+  try {
+    (void)open(uri, Side::Server, kSchema, kVer, o);
+  } catch (const std::system_error&) {
+    threw = true;
+  }
+  const auto el = std::chrono::steady_clock::now() - t0;
+  HSMSG_CHECK(threw);
+  HSMSG_CHECK(el >= std::chrono::milliseconds(50));
+  HSMSG_CHECK(el < std::chrono::milliseconds(1500));
+}
+
+HSMSG_TEST(open_tcp_pair_with_options) {
+  tcp::TcpListener lis("127.0.0.1", 0);
+  const std::string uri = "tcp://127.0.0.1:" + std::to_string(lis.port());
+  bool srv_ok = false;
+  std::thread srv([&] {
+    try {
+      srv_ok = server_roundtrip(AnyTransport(lis.accept(kSchema, kVer)));
+    } catch (...) {
+    }
+  });
+  JoinGuard jg{srv};
+  OpenOptions o;
+  o.timeout = std::chrono::seconds(5);
+  o.tcp.tx_capacity = 8192;
+  o.tcp.max_frame = 1024;
+  AnyTransport c = open(uri, Side::Client, kSchema, kVer, o);
+  auto& t = std::get<tcp::TcpDuplex>(c);
+  HSMSG_CHECK(t.try_claim(1025) == nullptr);  // o.tcp.max_frame applied
+  HSMSG_CHECK(t.try_claim(1024) != nullptr);  // (claim abandoned, not committed)
+  const bool cli_ok = client_roundtrip(std::move(c), 30);
   srv.join();
   HSMSG_CHECK(cli_ok);
   HSMSG_CHECK(srv_ok);

@@ -24,6 +24,7 @@
 //     run_loop(ep);   // poll/send on ep; never visits again
 //   }, any);
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -155,19 +156,37 @@ inline ParsedUri parse_uri(std::string_view uri) {
   return r;
 }
 
-// Opens the transport named by `uri`. Blocks (bounded by the transports'
-// timeouts) until the peer is there; throws on failure.
+// Options for open(). Defaults suit "start both processes in any order".
+struct OpenOptions {
+  // Bounds, per step: TCP accept (server) / connect (client) and the TCP
+  // handshake; shm attach (client: wait for the segment to appear and be
+  // published). Overrides tcp.timeout. A TCP client facing a closed port gets
+  // ECONNREFUSED at once (connect is not retried), so start the server first.
+  std::chrono::milliseconds timeout{30000};
+  // Full-ring policy for shm transports (TCP backpressure is always "fail":
+  // try_claim returns nullptr when the user-space tx buffer is full).
+  shm::FullPolicy policy{shm::FullPolicy::Block};
+  shm::ShmOptions shm{};  // block_timeout / drop_wait for `policy`
+  tcp::TcpOptions tcp{};  // tx_capacity / max_frame; its timeout is ignored
+};
+
+// Opens the transport named by `uri`. Blocks (bounded by opts.timeout) until
+// the peer is there; throws on failure.
 inline AnyTransport open(std::string_view uri, Side side, std::uint32_t schema_id,
-                         std::uint32_t schema_version) {
+                         std::uint32_t schema_version, const OpenOptions& opts = {}) {
   const ParsedUri p = parse_uri(uri);
   if (p.scheme == ParsedUri::Scheme::Shm) {
     if (side == Side::Server)
-      return shm::ShmDuplex::create(p.name, schema_id, schema_version, p.ring_bytes);
-    return shm::ShmDuplex::attach(p.name, schema_id, schema_version);
+      return shm::ShmDuplex::create(p.name, schema_id, schema_version, p.ring_bytes,
+                                    opts.policy, opts.shm);
+    return shm::ShmDuplex::attach(p.name, schema_id, schema_version, opts.timeout,
+                                  opts.policy, opts.shm);
   }
+  tcp::TcpOptions to = opts.tcp;
+  to.timeout = opts.timeout;
   if (side == Side::Server)
-    return tcp::TcpDuplex::listen_accept(p.name, p.port, schema_id, schema_version);
-  return tcp::TcpDuplex::connect(p.name, p.port, schema_id, schema_version);
+    return tcp::TcpDuplex::listen_accept(p.name, p.port, schema_id, schema_version, to);
+  return tcp::TcpDuplex::connect(p.name, p.port, schema_id, schema_version, to);
 }
 
 }  // namespace hsmsg
