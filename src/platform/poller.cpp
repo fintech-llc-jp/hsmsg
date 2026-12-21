@@ -3,6 +3,7 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <climits>
 #include <system_error>
 
 #if defined(__linux__)
@@ -60,7 +61,8 @@ std::size_t Poller::wait(std::chrono::nanoseconds timeout, std::span<int> out) {
   int ms = -1;
   if (timeout.count() >= 0) {
     // round up so a tiny positive timeout does not become a busy 0
-    ms = static_cast<int>((timeout.count() + 999'999) / 1'000'000);
+    const long long m = (timeout.count() + 999'999) / 1'000'000;
+    ms = m > INT_MAX ? INT_MAX : static_cast<int>(m);
   }
   const int n = ::epoll_wait(pfd_, evs, max, ms);
   if (n < 0) {

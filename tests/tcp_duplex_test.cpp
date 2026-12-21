@@ -317,12 +317,14 @@ HSMSG_TEST(schema_mismatch_fails_handshake) {
     std::thread t([&] {
       try {
         auto d = l.accept(1, 1);
+      } catch (const std::system_error&) {  // timeout/syscall: not a handshake mismatch
       } catch (const std::runtime_error&) {
         srv_threw = true;
       }
     });
     try {
       auto d = TcpDuplex::connect("127.0.0.1", port, variant == 0 ? 2 : 1, variant == 0 ? 1 : 2);
+    } catch (const std::system_error&) {
     } catch (const std::runtime_error&) {
       cli_threw = true;
     }
@@ -330,6 +332,105 @@ HSMSG_TEST(schema_mismatch_fails_handshake) {
     HSMSG_CHECK(cli_threw);
     HSMSG_CHECK(srv_threw);
   }
+}
+
+HSMSG_TEST(bad_magic_fails_handshake) {
+  TcpListener l("127.0.0.1", 0);
+  const auto port = l.port();
+  bool threw = false;
+  std::thread t([&] {
+    try {
+      auto d = l.accept(kSchema, kVer);
+    } catch (const std::system_error&) {
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+  });
+  int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  sockaddr_in a{};
+  a.sin_family = AF_INET;
+  a.sin_port = htons(port);
+  ::inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+  HSMSG_CHECK(::connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0);
+  const Hello bad{0xDEADBEEFu, kSchema, kVer, 0};
+  write_raw(fd, &bad, sizeof bad);
+  t.join();
+  ::close(fd);
+  HSMSG_CHECK(threw);
+}
+
+HSMSG_TEST(invalid_options_throw_before_socket_work) {
+  TcpOptions o;
+  o.max_frame = 4;
+  bool t1 = false, t2 = false, t3 = false;
+  try { TcpDuplex::connect("127.0.0.1", 1, 1, 1, o); } catch (const std::invalid_argument&) { t1 = true; }
+  try { TcpDuplex::listen_accept("127.0.0.1", 0, 1, 1, o); } catch (const std::invalid_argument&) { t2 = true; }
+  TcpListener l("127.0.0.1", 0);
+  TcpOptions o2;
+  o2.tx_capacity = 100;
+  try { l.accept(1, 1, o2); } catch (const std::invalid_argument&) { t3 = true; }
+  HSMSG_CHECK(t1);
+  HSMSG_CHECK(t2);
+  HSMSG_CHECK(t3);
+}
+
+HSMSG_TEST(header_only_frame_len_8_accepted) {
+  RawPeer rp;
+  make_raw_peer(rp);
+  std::byte f[8] = {};
+  const std::uint32_t len = 8, type = 4;
+  std::memcpy(f, &len, 4);
+  std::memcpy(f + 4, &type, 4);
+  write_raw(rp.fd, f, 8);
+  std::span<const std::byte> rec;
+  HSMSG_CHECK(spin_until([&] { return !(rec = rp.duplex->peek()).empty(); }));
+  HSMSG_CHECK_EQ(rec.size(), 8u);
+  HSMSG_CHECK(!rp.duplex->is_broken());
+  rp.duplex->release();
+}
+
+HSMSG_TEST(wait_readable_does_not_spin_on_partial_frame) {
+  RawPeer rp;
+  make_raw_peer(rp);
+  TcpDuplex& d = *rp.duplex;
+  std::byte f[16] = {};
+  const std::uint32_t len = 16, type = 1;
+  std::memcpy(f, &len, 4);
+  std::memcpy(f + 4, &type, 4);
+  write_raw(rp.fd, f, 10);  // partial: 10 of 16 bytes
+  HSMSG_CHECK(d.wait_readable(2s));  // the 10 bytes are readable once
+  HSMSG_CHECK(d.peek().empty());     // ... consumed into the rx buffer, frame incomplete
+  const auto t0 = Clock::now();
+  HSMSG_CHECK(!d.wait_readable(50ms));
+  HSMSG_CHECK(Clock::now() - t0 >= 40ms);
+  write_raw(rp.fd, f + 10, 6);
+  HSMSG_CHECK(d.wait_readable(2s));
+  HSMSG_CHECK(spin_until([&] { return !d.peek().empty(); }));
+  d.release();
+  // two frames in one read: second is already buffered after release
+  std::byte two[32];
+  std::memcpy(two, f, 16);
+  std::memcpy(two + 16, f, 16);
+  write_raw(rp.fd, two, 32);
+  HSMSG_CHECK(spin_until([&] { return !d.peek().empty(); }));
+  d.release();
+  HSMSG_CHECK(d.wait_readable(0ns));  // buffered complete frame: immediate
+  HSMSG_CHECK(!d.peek().empty());
+}
+
+HSMSG_TEST(peek_flushes_tx_while_frame_held) {
+  auto pr = make_pair_duplex();
+  std::byte f[8] = {};
+  const std::uint32_t len = 8, type = 2;
+  std::memcpy(f, &len, 4);
+  std::memcpy(f + 4, &type, 4);
+  std::byte* p = pr.b.try_claim(8);
+  HSMSG_CHECK(p != nullptr);
+  std::memcpy(p + 4, &type, 4);
+  pr.b.commit();
+  HSMSG_CHECK(spin_until([&] { return !pr.a.peek().empty(); }));  // a holds a frame
+  HSMSG_CHECK(!pr.a.peek().empty());                              // early-return path
+  HSMSG_CHECK_EQ(pr.a.pending_tx_bytes(), 0u);
 }
 
 HSMSG_TEST(connect_refused_and_accept_timeout_throw_system_error) {

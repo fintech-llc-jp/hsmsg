@@ -149,6 +149,13 @@ void read_all(int fd, void* buf, std::size_t n, Clock::time_point deadline) {
   }
 }
 
+void validate(const TcpOptions& opts) {
+  if (opts.max_frame < 8 || opts.max_frame > 0xFFFFFFFFu)
+    throw std::invalid_argument("max_frame must be in [8, 2^32)");
+  if (opts.tx_capacity < opts.max_frame)
+    throw std::invalid_argument("tx_capacity must be >= max_frame");
+}
+
 std::size_t round_up8(std::size_t n) { return (n + 7) & ~std::size_t{7}; }
 
 }  // namespace
@@ -243,12 +250,14 @@ TcpDuplex TcpDuplex::establish(int fd, std::uint32_t schema_id, std::uint32_t sc
 TcpDuplex TcpDuplex::listen_accept(std::string_view host, std::uint16_t port,
                                    std::uint32_t schema_id, std::uint32_t schema_version,
                                    TcpOptions opts) {
+  validate(opts);
   TcpListener l(host, port);
   return l.accept(schema_id, schema_version, opts);
 }
 
 TcpDuplex TcpDuplex::connect(std::string_view host, std::uint16_t port, std::uint32_t schema_id,
                              std::uint32_t schema_version, TcpOptions opts) {
+  validate(opts);
   const sockaddr_in addr = resolve(host, port);
   Fd s(::socket(AF_INET, SOCK_STREAM, 0));
   if (s.fd < 0) throw_errno("socket");
@@ -332,8 +341,8 @@ bool TcpDuplex::parse_frame() noexcept {
 
 std::span<const std::byte> TcpDuplex::peek() noexcept {
   if (fd_ < 0 || broken_) return {};
-  if (have_frame_) return {rx_.data() + rd_, frame_len_};
   flush();
+  if (have_frame_) return {rx_.data() + rd_, frame_len_};
   if (parse_frame()) return {rx_.data() + rd_, frame_len_};
   if (broken_ || closed_) return {};
   if (rd_ == wr_) {
@@ -386,7 +395,13 @@ bool TcpDuplex::is_connected() noexcept {
 
 bool TcpDuplex::wait_readable(std::chrono::nanoseconds timeout) {
   if (fd_ < 0) return false;
-  if (have_frame_ || (wr_ - rd_) >= 4) return true;  // buffered data: caller should peek
+  if (broken_ || closed_) return true;  // let the caller notice the dead connection
+  if (have_frame_) return true;
+  if (const std::size_t avail = wr_ - rd_; avail >= 4) {  // complete frame already buffered?
+    std::uint32_t len;
+    std::memcpy(&len, rx_.data() + rd_, sizeof len);
+    if (len < header_size || len > max_frame_ || avail >= len) return true;  // bad len: peek flags it
+  }
   if (!poller_) {
     poller_ = std::make_unique<platform::Poller>();
     poller_->add(fd_);
@@ -430,6 +445,7 @@ TcpListener& TcpListener::operator=(TcpListener&& o) noexcept {
 
 TcpDuplex TcpListener::accept(std::uint32_t schema_id, std::uint32_t schema_version,
                               TcpOptions opts) {
+  validate(opts);
   if (fd_ < 0) throw std::logic_error("TcpListener already used");
   const auto deadline = Clock::now() + opts.timeout;
   int c = -1;
