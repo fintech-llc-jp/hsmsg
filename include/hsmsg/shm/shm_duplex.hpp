@@ -159,8 +159,9 @@ class ShmDuplex {
   ShmDuplex(const ShmDuplex&) = delete;
   ShmDuplex& operator=(const ShmDuplex&) = delete;
   // A moved-from ShmDuplex is inert: beat() is a no-op, is_connected() returns
-  // false, try_claim()/peek() return nullptr/empty; it may be destroyed or
-  // assigned to.
+  // false, try_claim()/peek() return nullptr/empty, release() is a no-op (and
+  // commit() must not be called, as no claim can succeed); it may be
+  // destroyed or assigned to.
   ShmDuplex(ShmDuplex&& o) noexcept { steal(o); }
   ShmDuplex& operator=(ShmDuplex&& o) noexcept {
     if (this != &o) {
