@@ -586,7 +586,7 @@ HSMSG_TEST(poller_basic) {
   po.remove(fds[0]);  // double remove is a no-op
   // peer close is readable (EOF)
   po.add(fds[0]);
-  ::read(fds[0], &c, 1);
+  HSMSG_CHECK_EQ(::read(fds[0], &c, 1), 1);  // drain the byte written above
   ::close(fds[1]);
   HSMSG_CHECK_EQ(po.wait(2s, ready), 1u);
   ::close(fds[0]);
