@@ -14,7 +14,7 @@ Requires only CMake >= 3.25 and Ninja.
 ```sh
 cmake --preset macos-release      # or macos-debug / linux-debug / linux-release
 cmake --build --preset macos-release
-ctest --preset macos-release      # 7 suites
+ctest --preset macos-release
 ```
 
 Linux-only sanitizer presets (`CXX=clang++ cmake --preset ...` selects the compiler):
@@ -24,7 +24,11 @@ cmake --preset linux-asan && cmake --build --preset linux-asan && ctest --preset
 cmake --preset linux-tsan && cmake --build --preset linux-tsan && ctest --preset linux-tsan  # TSan
 ```
 
-Builds use `-Wall -Wextra -Wpedantic -Werror`. CI (`.github/workflows/ci.yml`)
+When hsmsg is the top-level project, builds use `-Wall -Wextra -Wpedantic
+-Werror` (not imposed on a parent project that pulls hsmsg in via
+`add_subdirectory`/FetchContent). The release presets add `-march=native`
+(Linux) / `-mcpu=native` (macOS): those binaries are tuned for, and may only
+run on, the build machine's CPU — do not ship them elsewhere. CI (`.github/workflows/ci.yml`)
 runs macOS (debug/release) and Linux gcc+clang (debug/release/asan/tsan).
 
 ## Layout
@@ -36,7 +40,7 @@ include/hsmsg/
   shm/        ShmSegment, ShmDuplex (two rings in one POSIX shm segment)
   tcp/        TcpDuplex (length-framed TCP)
   endpoint.hpp, protocol.hpp   typed send/poll over any transport
-  connect.hpp                  open(uri, Side, schema_id, version) -> AnyTransport
+  connect.hpp                  open(uri, Side, schema_id, version[, OpenOptions]) -> AnyTransport
   worker.hpp                   dedicated thread with optional pinning
 src/          platform, shm and tcp compiled parts
 tests/        in-repo test harness (hsmsg_test.hpp) and test-only messages
@@ -63,10 +67,44 @@ URIs: `shm://NAME[?ring=SIZE]` (SIZE power of two, e.g. `1MiB`; server creates,
 client attaches) and `tcp://HOST:PORT` (server listens, client connects).
 See `tests/connect_test.cpp` for a complete round trip.
 
+`open()` takes an optional `hsmsg::OpenOptions`:
+
+| field     | default  | meaning |
+|-----------|----------|---------|
+| `timeout` | 30 s     | bounds TCP accept (server) / connect + handshake (client) and shm attach (client waits for the segment); overrides `tcp.timeout` |
+| `policy`  | `Block`  | shm full-ring policy: `Block`, `Fail`, `DropOldest` |
+| `shm`     | `{1 s, 0}` | `ShmOptions{block_timeout, drop_wait}` for `policy` |
+| `tcp`     | defaults | `TcpOptions` `tx_capacity` / `max_frame` |
+
+A TCP client facing a closed port fails at once (ECONNREFUSED; no retry), so
+start the server first. The shm server never waits.
+
+### Full-ring policies (shm)
+
+- `Block` busy-spins (`cpu_relax`, no sleeping / futex) until space appears or
+  `block_timeout` passes, then `try_claim` returns nullptr.
+- `Fail` returns nullptr at once.
+- `DropOldest` asks the consumer to drop the oldest unread record (at most one
+  per full-ring event), retries for at most `drop_wait` (default 0), then
+  returns nullptr. Only the consumer advances the ring tail: it applies the drop
+  at its next `peek()` while holding no record. So with an idle or dead
+  consumer — or one that sits on a peeked record — `DropOldest` returns nullptr
+  and the *newest* message is lost; with `drop_wait = 0` this also happens for
+  the send that first hits a full ring with a live consumer. Give `drop_wait` a
+  small budget if the consumer is live. A producer-side tail CAS (true
+  drop-without-consumer) is planned for M1.
+
+### Heartbeat (shm)
+
+`ShmDuplex::is_connected(timeout)` reports whether the *peer's* heartbeat
+changed within `timeout`. Nothing beats implicitly: each side must call
+`ShmDuplex::beat()` periodically (e.g. from its poll loop) for this to work.
+
 ## Platform notes
 
 - Cache line: 128 bytes on Apple Silicon, 64 elsewhere (ring layout follows).
-- macOS has no futex: blocking waits are busy-poll + yield; Linux uses futex.
+- `platform::wait_on`/`wake` (futex on Linux, busy-poll + yield on macOS) exist
+  but no transport uses them yet: `Block` busy-spins.
 - Poller: kqueue on macOS, epoll on Linux.
 - CPU pinning / RT priority (`ThreadConfig`) is applied on Linux only; on macOS
   it is accepted and ignored (`Worker::pinned()` reports false).
@@ -77,8 +115,9 @@ See `tests/connect_test.cpp` for a complete round trip.
 
 ## Known limitations
 
-- Ring `DropOldest` overflow policy requires the consumer not to hold a peeked record.
+- `DropOldest` cannot drop without the consumer (see above): an idle/dead
+  consumer means nullptr after `drop_wait`.
 - IPv4 only (no IPv6 literals).
 - TCP accept is one-shot: a server accepts a single connection.
-- GCC's TSan cannot model `atomic_thread_fence` (`SpscRing::init`); the
-  `linux-tsan` preset demotes that diagnostic (`-Wno-error=tsan`).
+- The ring consumer validates record headers read from shared memory; a corrupt
+  header makes `peek()` return empty forever (`ShmDuplex::rx_broken()`).

@@ -6,7 +6,11 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-add_compile_options(-Wall -Wextra -Wpedantic -Werror)
+# Strict warnings only when hsmsg is the top-level project, so a consumer using
+# add_subdirectory/FetchContent is not broken by newer-compiler warnings.
+if(PROJECT_IS_TOP_LEVEL)
+  add_compile_options(-Wall -Wextra -Wpedantic -Werror)
+endif()
 
 add_library(hsmsg INTERFACE)
 add_library(hsmsg::hsmsg ALIAS hsmsg)
