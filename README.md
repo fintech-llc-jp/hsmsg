@@ -109,8 +109,11 @@ changed within `timeout`. Nothing beats implicitly: each side must call
 - CPU pinning / RT priority (`ThreadConfig`) is applied on Linux only; on macOS
   it is accepted and ignored (`Worker::pinned()` reports false).
 - macOS limits POSIX shm names to 31 characters including the leading `/`.
-- Message schemas (SBE) will live in the future `lowlat-stack` repo; hsmsg
-  tests use test-only messages (`tests/test_messages.hpp`).
+- Message schemas (SBE) live in the application repos (the trading messages in
+  `hsmatch`); hsmsg tests use test-only messages (`tests/test_messages.hpp`).
+- The shared-memory layout is specified byte by byte in
+  [`docs/shm-abi.md`](docs/shm-abi.md) so non-C++ peers (e.g. Java) can attach;
+  `tests/shm_abi_test.cpp` checks the implementation against it.
 - TCP sequence numbers / resend are deferred (not implemented).
 
 ## Known limitations

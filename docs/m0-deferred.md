@@ -22,3 +22,7 @@ Collected from per-task and final reviews. None block M0.
 ## API / docs polish
 - Document generic-lambda catch-all handlers and UnknownMessage interaction; behaviour when fill/handler throws; UnknownMessage-handled records are not counted in stats.
 - `hsmsg::open` shadows `::open`; worker exceptions are swallowed (only `failed()`); no tcp-server `open()` test.
+
+- Java (SlowPath) peer: only the ABI spec (`docs/shm-abi.md`) exists; no Java
+  implementation, minimum Java version, or macOS `shm_open` access (Panama/JNI) is
+  decided yet. ABI is v0 (pre-release); a layout change must change `magic`.
