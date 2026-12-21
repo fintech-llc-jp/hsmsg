@@ -6,6 +6,7 @@
 #include <system_error>
 #include <thread>
 #include <variant>
+#include <vector>
 
 #include "hsmsg/connect.hpp"
 #include "hsmsg/endpoint.hpp"
@@ -405,6 +406,30 @@ HSMSG_TEST(worker_destroyed_from_own_thread_does_not_terminate) {
   HSMSG_CHECK(deleted);
   // Let the detached thread finish before the test's locals go away.
   std::this_thread::sleep_for(std::chrono::milliseconds(20));
+}
+
+// stop() is thread-safe: concurrent callers must not join the same thread twice.
+HSMSG_TEST(worker_concurrent_stop_is_safe) {
+  constexpr int kThreads = 4;
+  for (int iter = 0; iter < 200; ++iter) {
+    Worker w({}, [](const Worker& self) {
+      while (!self.stop_requested()) std::this_thread::yield();
+    });
+    std::atomic<int> ready{0};
+    std::atomic<bool> go{false};
+    std::vector<std::thread> ts;
+    for (int i = 0; i < kThreads; ++i) {
+      ts.emplace_back([&] {
+        ready.fetch_add(1);
+        while (!go.load()) std::this_thread::yield();
+        w.stop();
+      });
+    }
+    while (ready.load() < kThreads) std::this_thread::yield();
+    go.store(true);
+    for (auto& t : ts) t.join();
+    HSMSG_CHECK(w.stop_requested());
+  }  // ~Worker after the concurrent stops
 }
 
 HSMSG_TEST_MAIN()
