@@ -30,6 +30,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <variant>
 
 #include "hsmsg/protocol.hpp"
@@ -88,6 +89,7 @@ inline std::size_t parse_size(std::string_view uri, std::string_view s) {
   constexpr std::uint64_t cap = std::uint64_t{1} << 40;  // far above any valid ring
   std::uint64_t n = 0;
   if (!parse_u64(s, cap, n)) bad_uri(uri, "malformed ring size");
+  if (n > cap / mult) bad_uri(uri, "ring size too large");
   n *= mult;
   if (n == 0 || (n & (n - 1)) != 0) bad_uri(uri, "ring size must be a power of two");
   if (n > std::numeric_limits<std::size_t>::max()) bad_uri(uri, "ring size too large");

@@ -83,6 +83,14 @@ bool server_roundtrip(AnyTransport any) {
       any);
 }
 
+// Joins on destruction so a failing step cannot reach std::terminate.
+struct JoinGuard {
+  std::thread& t;
+  ~JoinGuard() {
+    if (t.joinable()) t.join();
+  }
+};
+
 }  // namespace
 
 HSMSG_TEST(parse_shm_defaults) {
@@ -134,6 +142,8 @@ HSMSG_TEST(parse_rejects_bad_uris) {
   HSMSG_CHECK(bad("shm://o?ring=4mib"));
   HSMSG_CHECK(bad("shm://o?ring=MiB"));
   HSMSG_CHECK(bad("shm://o?ring=99999999999999999999GiB"));
+  HSMSG_CHECK(bad("shm://o?ring=25769803776GiB"));  // 3*2^33 GiB wrapped to 2^63
+  HSMSG_CHECK(bad("shm://o?ring=17592186044416MiB"));  // 2^44 MiB, above cap
 }
 
 HSMSG_TEST(open_rejects_bad_uri_and_bad_ring) {
@@ -148,7 +158,13 @@ HSMSG_TEST(open_shm_pair_ping_pong) {
   cleanup(name);
   const std::string uri = "shm://" + name + "?ring=64KiB";
   bool srv_ok = false;
-  std::thread srv([&] { srv_ok = server_roundtrip(open(uri, Side::Server, kSchema, kVer)); });
+  std::thread srv([&] {
+    try {
+      srv_ok = server_roundtrip(open(uri, Side::Server, kSchema, kVer));
+    } catch (...) {
+    }
+  });
+  JoinGuard jg{srv};
   // Client attach waits (bounded) for the segment to appear.
   const bool cli_ok = client_roundtrip(open(uri, Side::Client, kSchema, kVer), 10);
   srv.join();
@@ -170,8 +186,12 @@ HSMSG_TEST(open_tcp_pair_ping_pong) {
   const std::string uri = "tcp://127.0.0.1:" + std::to_string(lis.port());
   bool srv_ok = false;
   std::thread srv([&] {
-    srv_ok = server_roundtrip(AnyTransport(lis.accept(kSchema, kVer)));
+    try {
+      srv_ok = server_roundtrip(AnyTransport(lis.accept(kSchema, kVer)));
+    } catch (...) {
+    }
   });
+  JoinGuard jg{srv};
   AnyTransport c = open(uri, Side::Client, kSchema, kVer);
   HSMSG_CHECK(std::holds_alternative<tcp::TcpDuplex>(c));
   const bool cli_ok = client_roundtrip(std::move(c), 20);
@@ -188,6 +208,10 @@ HSMSG_TEST(worker_runs_loop_and_stops) {
     while (!self.stop_requested()) ++spins;
   });
   while (!started) std::this_thread::yield();
+  {
+    const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (spins == 0 && std::chrono::steady_clock::now() < dl) std::this_thread::yield();
+  }
   HSMSG_CHECK(!w.stop_requested());
   w.stop();
   HSMSG_CHECK(w.stop_requested());
@@ -206,7 +230,10 @@ HSMSG_TEST(worker_void_loop_polls_itself_by_reference) {
   });
   wp = &w;
   go = true;
-  while (spins == 0) std::this_thread::yield();
+  {
+    const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (spins == 0 && std::chrono::steady_clock::now() < dl) std::this_thread::yield();
+  }
   w.stop();
   HSMSG_CHECK(w.stop_requested());
 }
