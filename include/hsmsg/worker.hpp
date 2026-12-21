@@ -18,6 +18,12 @@
 // initialised before the thread starts.
 //
 // If the loop throws, the exception is swallowed and failed() becomes true.
+//
+// Calling stop() from the worker's own thread (inside the loop) only requests
+// the stop; the thread stays joinable and a later stop()/~Worker from another
+// thread joins it. Destroying the Worker from its own thread (the loop deletes
+// it) cannot join, so the thread is DETACHED: the loop must then return
+// without touching the Worker again and without throwing.
 
 #include <atomic>
 #include <functional>
@@ -48,7 +54,10 @@ class Worker {
   Worker(const Worker&) = delete;
   Worker& operator=(const Worker&) = delete;
 
-  ~Worker() { stop(); }
+  ~Worker() {
+    stop();
+    if (thread_.joinable()) thread_.detach();  // only when run on the worker thread
+  }
 
   void stop() noexcept {
     stop_.store(true, std::memory_order_release);

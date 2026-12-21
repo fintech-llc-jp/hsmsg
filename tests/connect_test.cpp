@@ -378,4 +378,33 @@ HSMSG_TEST(worker_loop_exception_is_contained) {
   HSMSG_CHECK(w.failed());
 }
 
+HSMSG_TEST(worker_stop_from_own_thread_then_destroy) {
+  std::atomic<bool> exited{false};
+  {
+    Worker w({}, [&](const Worker& self) {
+      const_cast<Worker&>(self).stop();  // self-stop: must not join itself
+      while (!self.stop_requested()) {}
+      exited = true;
+    });
+  }  // ~Worker on the main thread joins the (still joinable) thread
+  HSMSG_CHECK(exited);
+}
+
+HSMSG_TEST(worker_destroyed_from_own_thread_does_not_terminate) {
+  std::atomic<Worker*> wp{nullptr};
+  std::atomic<bool> deleted{false};
+  auto* w = new Worker({}, [&] {
+    Worker* self = nullptr;
+    while (!(self = wp.load())) std::this_thread::yield();
+    delete self;  // ~Worker on its own thread: detaches instead of terminate
+    deleted = true;
+  });
+  wp = w;
+  const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!deleted && std::chrono::steady_clock::now() < dl) std::this_thread::yield();
+  HSMSG_CHECK(deleted);
+  // Let the detached thread finish before the test's locals go away.
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+}
+
 HSMSG_TEST_MAIN()
