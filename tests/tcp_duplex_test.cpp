@@ -610,4 +610,51 @@ HSMSG_TEST(poller_two_fds_and_move) {
   for (int fd : {a[0], a[1], b[0], b[1]}) ::close(fd);
 }
 
+// ---- send failure accounting (Bugbot: silent frame loss) -------------------
+
+HSMSG_TEST(commit_reports_failure_after_peer_reset) {
+  auto pr = make_pair_duplex();
+  { TcpDuplex dead = std::move(pr.a); }  // peer closes its socket
+  const auto deadline = Clock::now() + 5s;
+  bool failed = false;
+  while (Clock::now() < deadline) {
+    std::byte* p = pr.b.try_claim(1024);
+    if (p == nullptr) break;
+    const std::uint32_t type = 1;
+    std::memcpy(p + 4, &type, 4);
+    if (!pr.b.commit()) {
+      failed = true;
+      break;
+    }
+    std::this_thread::yield();
+  }
+  HSMSG_CHECK(failed);
+  HSMSG_CHECK(!pr.b.is_connected());
+  HSMSG_CHECK(pr.b.tx_lost_bytes() > 0);
+  HSMSG_CHECK(pr.b.try_claim(64) == nullptr);
+}
+
+HSMSG_TEST(endpoint_send_reports_failure_after_peer_reset) {
+  auto pr = make_pair_duplex();
+  { TcpDuplex dead = std::move(pr.a); }
+  Endpoint<P, Side::Client, TcpDuplex> ep(std::move(pr.b));
+  const auto deadline = Clock::now() + 5s;
+  std::uint64_t ok = 0;
+  bool failed = false;
+  while (Clock::now() < deadline) {
+    if (!ep.send<Data>([](Data& d) { d.seq = 1; })) {
+      failed = true;
+      break;
+    }
+    ++ok;
+    std::this_thread::yield();
+  }
+  HSMSG_CHECK(failed);
+  HSMSG_CHECK_EQ(ep.stats().send_failed, 1u);
+  HSMSG_CHECK_EQ(ep.stats().sent, ok);
+  HSMSG_CHECK_EQ(ep.stats().send_full, 0u);
+  HSMSG_CHECK(!ep.transport().is_connected());
+  HSMSG_CHECK(ep.transport().tx_lost_bytes() > 0);
+}
+
 HSMSG_TEST_MAIN()

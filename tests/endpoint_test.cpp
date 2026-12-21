@@ -173,4 +173,11 @@ HSMSG_TEST(short_known_record_counted_not_dispatched) {
   HSMSG_CHECK_EQ(p.srv.stats().unknown, 1u);
 }
 
+HSMSG_TEST(shm_send_success_has_no_send_failed) {
+  Pair p;
+  HSMSG_CHECK(p.cli.send<Ping>([](Ping&) {}));
+  HSMSG_CHECK_EQ(p.cli.stats().sent, 1u);
+  HSMSG_CHECK_EQ(p.cli.stats().send_failed, 0u);
+}
+
 HSMSG_TEST_MAIN()

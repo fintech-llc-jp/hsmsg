@@ -29,10 +29,13 @@
 
 namespace hsmsg {
 
+// commit() returns true if the record was accepted for delivery; false if the
+// transport failed/closed and the record (and any buffered unsent data) was
+// discarded.
 template <class T>
 concept DuplexTransport = requires(T t, std::size_t n) {
   { t.try_claim(n) } -> std::same_as<std::byte*>;
-  { t.commit() } -> std::same_as<void>;
+  { t.commit() } -> std::same_as<bool>;
   { t.peek() } -> std::same_as<std::span<const std::byte>>;
   { t.release() } -> std::same_as<void>;
 };
@@ -41,7 +44,8 @@ struct EndpointStats {
   std::uint64_t sent = 0;
   std::uint64_t received = 0;
   std::uint64_t unknown = 0;    // unknown/short records NOT handled by the handler
-  std::uint64_t send_full = 0;  // send() returned false
+  std::uint64_t send_full = 0;  // send() returned false: transport full (backpressure)
+  std::uint64_t send_failed = 0;  // send() returned false: transport failed/closed at commit
 };
 
 template <class Proto, Side S, DuplexTransport Transport>
@@ -58,7 +62,8 @@ class Endpoint {
   const EndpointStats& stats() const noexcept { return stats_; }
 
   // Claims space, zero-initialises a Msg in place, calls fill(Msg&), commits.
-  // Returns false if the transport is full (nothing is sent).
+  // Returns false if the transport is full (nothing is sent, send_full) or
+  // failed at commit (the record was lost, send_failed).
   template <class Msg, class Fill>
     requires(Proto::template can_send<S, Msg> && std::invocable<Fill, Msg&>)
   bool send(Fill&& fill) {
@@ -74,7 +79,10 @@ class Endpoint {
     Msg* m = new (p + header_size) Msg;
     std::memset(static_cast<void*>(m), 0, sizeof(Msg));
     std::forward<Fill>(fill)(*m);
-    t_.commit();
+    if (!t_.commit()) {
+      ++stats_.send_failed;
+      return false;
+    }
     ++stats_.sent;
     return true;
   }

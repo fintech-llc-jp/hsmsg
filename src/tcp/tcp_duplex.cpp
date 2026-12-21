@@ -178,6 +178,7 @@ TcpDuplex::TcpDuplex(TcpDuplex&& o) noexcept
       max_frame_(o.max_frame_),
       broken_(o.broken_),
       closed_(o.closed_),
+      tx_lost_bytes_(o.tx_lost_bytes_),
       stage_(std::move(o.stage_)),
       claim_len_(o.claim_len_),
       tx_(std::move(o.tx_)),
@@ -191,6 +192,7 @@ TcpDuplex::TcpDuplex(TcpDuplex&& o) noexcept
       poller_(std::move(o.poller_)) {
   o.fd_ = -1;
   o.closed_ = true;
+  o.tx_lost_bytes_ = 0;
   o.claim_len_ = o.tx_head_ = o.tx_tail_ = o.rd_ = o.wr_ = o.frame_len_ = 0;
   o.have_frame_ = false;
 }
@@ -202,6 +204,7 @@ TcpDuplex& TcpDuplex::operator=(TcpDuplex&& o) noexcept {
     max_frame_ = o.max_frame_;
     broken_ = o.broken_;
     closed_ = o.closed_;
+    tx_lost_bytes_ = o.tx_lost_bytes_;
     stage_ = std::move(o.stage_);
     claim_len_ = o.claim_len_;
     tx_ = std::move(o.tx_);
@@ -215,6 +218,7 @@ TcpDuplex& TcpDuplex::operator=(TcpDuplex&& o) noexcept {
     poller_ = std::move(o.poller_);
     o.fd_ = -1;
     o.closed_ = true;
+    o.tx_lost_bytes_ = 0;
     o.claim_len_ = o.tx_head_ = o.tx_tail_ = o.rd_ = o.wr_ = o.frame_len_ = 0;
     o.have_frame_ = false;
   }
@@ -290,10 +294,14 @@ std::byte* TcpDuplex::try_claim(std::size_t n) noexcept {
   return stage_.get();
 }
 
-void TcpDuplex::commit() noexcept {
-  if (claim_len_ == 0) return;
+bool TcpDuplex::commit() noexcept {
+  if (claim_len_ == 0) return false;
   const std::size_t n = claim_len_;
   claim_len_ = 0;
+  if (fd_ < 0 || broken_ || closed_) {  // connection died after the claim
+    tx_lost_bytes_ += n;
+    return false;
+  }
   if (tx_tail_ + n > tx_.size()) {  // compact: slide pending bytes to the front
     const std::size_t pend = tx_tail_ - tx_head_;
     std::memmove(tx_.data(), tx_.data() + tx_head_, pend);
@@ -303,6 +311,7 @@ void TcpDuplex::commit() noexcept {
   std::memcpy(tx_.data() + tx_tail_, stage_.get(), n);  // room guaranteed by try_claim
   tx_tail_ += n;
   flush();
+  return !closed_;
 }
 
 void TcpDuplex::flush() noexcept {
@@ -316,6 +325,7 @@ void TcpDuplex::flush() noexcept {
     if (w < 0 && errno == EINTR) continue;
     if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
     closed_ = true;  // EPIPE / ECONNRESET / other hard error
+    tx_lost_bytes_ += tx_tail_ - tx_head_;
     tx_head_ = tx_tail_ = 0;
     return;
   }

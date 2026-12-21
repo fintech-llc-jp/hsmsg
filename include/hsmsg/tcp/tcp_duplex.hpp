@@ -24,7 +24,8 @@
 // frame length < 8 or > max_frame marks the connection broken.
 //
 // Roles: one thread per TcpDuplex object (send and receive paths share the
-// buffers). Move-only; moved-from objects are safe to destroy. Sequence-number
+// buffers). commit() acceptance is not delivery: a later hard socket error
+// discards unsent buffered bytes (see tx_lost_bytes(), is_connected()). Move-only; moved-from objects are safe to destroy. Sequence-number
 // resend after reconnect is out of scope for M0.
 
 #include <chrono>
@@ -66,12 +67,24 @@ class TcpDuplex {
 
   // ---- DuplexTransport ---------------------------------------------------
   std::byte* try_claim(std::size_t n) noexcept;
-  void commit() noexcept;
+  // true: the record was accepted (buffered and/or handed to the kernel).
+  // false: nothing was claimed, or the connection is closed/failed and the
+  // frame was lost (counted in tx_lost_bytes()). Acceptance is NOT delivery:
+  // bytes accepted by earlier successful commits can still be lost if a later
+  // flush hits a hard error; they are accounted in tx_lost_bytes() and
+  // is_connected() turns false.
+  bool commit() noexcept;
   std::span<const std::byte> peek() noexcept;
   void release() noexcept;
 
   // ---- extras ------------------------------------------------------------
-  void flush() noexcept;  // push buffered tx to the socket (non-blocking)
+  // Push buffered tx to the socket (non-blocking). On a hard error (EPIPE,
+  // ECONNRESET, ...) the connection is marked closed and all still-unsent
+  // buffered bytes are discarded and added to tx_lost_bytes().
+  void flush() noexcept;
+  // Total bytes accepted by commit() (or claimed-and-committed after the
+  // connection died) that were discarded without reaching the kernel.
+  std::uint64_t tx_lost_bytes() const noexcept { return tx_lost_bytes_; }
   // False once the peer closed, a hard error occurred, or a bad frame arrived.
   bool is_connected() noexcept;
   bool is_broken() const noexcept { return broken_; }  // protocol violation
@@ -93,6 +106,7 @@ class TcpDuplex {
   std::size_t max_frame_ = 0;
   bool broken_ = false;
   bool closed_ = false;
+  std::uint64_t tx_lost_bytes_ = 0;
 
   // tx: staging (the claim) + byte buffer [tx_head_, tx_tail_) pending.
   std::unique_ptr<std::byte[]> stage_;

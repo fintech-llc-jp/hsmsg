@@ -206,7 +206,10 @@ class ShmDuplex {
     }
     return nullptr;
   }
-  void commit() noexcept { tx_.commit(); }
+  bool commit() noexcept {
+    tx_.commit();
+    return true;
+  }
   std::span<const std::byte> peek() noexcept {
     if (!hdr_) return {};
     return rx_.peek();
