@@ -15,7 +15,7 @@ target_include_directories(hsmsg INTERFACE
 target_compile_features(hsmsg INTERFACE cxx_std_20)
 
 add_subdirectory(src)
-target_link_libraries(hsmsg INTERFACE hsmsg_platform hsmsg_shm)
+target_link_libraries(hsmsg INTERFACE hsmsg_platform hsmsg_shm hsmsg_tcp)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   enable_testing()

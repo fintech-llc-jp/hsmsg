@@ -1,4 +1,4 @@
-add_library(hsmsg_platform STATIC platform/thread_config.cpp)
+add_library(hsmsg_platform STATIC platform/thread_config.cpp platform/poller.cpp)
 target_include_directories(hsmsg_platform PUBLIC
   $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>)
 target_compile_features(hsmsg_platform PUBLIC cxx_std_20)
@@ -16,3 +16,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(hsmsg_shm PUBLIC ${HSMSG_RT_LIB})
   endif()
 endif()
+
+add_library(hsmsg_tcp STATIC tcp/tcp_duplex.cpp)
+target_include_directories(hsmsg_tcp PUBLIC
+  $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>)
+target_compile_features(hsmsg_tcp PUBLIC cxx_std_20)
+target_link_libraries(hsmsg_tcp PUBLIC hsmsg_platform)
