@@ -49,10 +49,18 @@ std::string to_str(const T& v) {
   }
 }
 
+// Integral types compared with std::cmp_equal; char types and bool are not
+// valid for it and fall back to ==.
+template <class T>
+inline constexpr bool is_plain_int =
+    std::is_integral_v<T> && !std::is_same_v<T, bool> &&
+    !std::is_same_v<T, char> && !std::is_same_v<T, wchar_t> &&
+    !std::is_same_v<T, char8_t> && !std::is_same_v<T, char16_t> &&
+    !std::is_same_v<T, char32_t>;
+
 template <class A, class B>
 bool equal(const A& a, const B& b) {
-  if constexpr (std::is_integral_v<A> && std::is_integral_v<B> &&
-                !std::is_same_v<A, bool> && !std::is_same_v<B, bool>) {
+  if constexpr (is_plain_int<A> && is_plain_int<B>) {
     return std::cmp_equal(a, b);
   } else {
     return a == b;

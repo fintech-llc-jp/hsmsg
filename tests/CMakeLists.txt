@@ -7,3 +7,4 @@ endfunction()
 
 hsmsg_add_test(smoke_test smoke_test.cpp)
 hsmsg_add_test(platform_test platform_test.cpp)
+hsmsg_add_test(spsc_ring_test spsc_ring_test.cpp)
