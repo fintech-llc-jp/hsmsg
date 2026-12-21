@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  macos:
+    name: macos-${{ matrix.preset }} (apple clang)
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [macos-debug, macos-release]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ninja if missing
+        run: command -v ninja >/dev/null || brew install ninja
+      - run: cmake --preset ${{ matrix.preset }}
+      - run: cmake --build --preset ${{ matrix.preset }}
+      - run: ctest --preset ${{ matrix.preset }} --output-on-failure
+
+  linux:
+    name: ${{ matrix.preset }} (${{ matrix.cxx }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # g++ / clang++ are whatever the ubuntu-latest runner image provides.
+        cxx: [g++, clang++]
+        preset: [linux-debug, linux-release, linux-asan, linux-tsan]
+    env:
+      CXX: ${{ matrix.cxx }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ninja if missing
+        run: command -v ninja >/dev/null || (sudo apt-get update && sudo apt-get install -y ninja-build)
+      - run: cmake --preset ${{ matrix.preset }}
+      - run: cmake --build --preset ${{ matrix.preset }}
+      - run: ctest --preset ${{ matrix.preset }} --output-on-failure
