@@ -246,12 +246,23 @@ HSMSG_TEST(large_burst_with_slow_reader_delivered_in_order) {
   constexpr std::uint64_t N = 120000;  // 120k * 56 B = 6.7 MB >> socket buffers
   std::uint64_t next = 0;
   bool in_order = true;
-  // The reader does not start until the sender has seen a full send (it
-  // must: 6.7 MB cannot fit in socket buffers + 64 KiB tx), so the
+  // Fixed kernel buffers (explicit sizes also disable loopback autotuning,
+  // which on macOS can grow to 4 MB send + 4 MB receive and absorb the whole
+  // burst) so 6.7 MB cannot fit in socket buffers + 64 KiB tx. Not too small:
+  // a tiny receive window makes Linux loopback crawl. The reader does not
+  // start until the sender has seen a full send (or finished), so the
   // backpressure path is exercised deterministically -- no sleep race.
-  std::atomic<bool> saw_full{false};
+  const int kSndBuf = 64 << 10, kRcvBuf = 256 << 10;
+  HSMSG_CHECK(::setsockopt(cli.transport().fd(), SOL_SOCKET, SO_SNDBUF, &kSndBuf,
+                           sizeof kSndBuf) == 0);
+  HSMSG_CHECK(::setsockopt(srv.transport().fd(), SOL_SOCKET, SO_RCVBUF, &kRcvBuf,
+                           sizeof kRcvBuf) == 0);
+  std::atomic<bool> saw_full{false}, sender_done{false};
   std::thread reader([&] {
-    (void)spin_until([&] { return saw_full.load(std::memory_order_acquire); }, 20s);
+    (void)spin_until([&] {
+      return saw_full.load(std::memory_order_acquire) ||
+             sender_done.load(std::memory_order_acquire);
+    }, 20s);
     const auto deadline = Clock::now() + 20s;
     while (next < N && Clock::now() < deadline) {
       srv.poll(overloaded{[](const Ping&) {}, [&](const Data& d) {
@@ -268,6 +279,7 @@ HSMSG_TEST(large_burst_with_slow_reader_delivered_in_order) {
       std::this_thread::yield();
     }
   }
+  sender_done.store(true, std::memory_order_release);
   while (cli.transport().pending_tx_bytes() > 0 && Clock::now() < deadline) {
     cli.transport().flush();
     std::this_thread::yield();
