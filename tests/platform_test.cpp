@@ -3,6 +3,11 @@
 #include <cstdint>
 #include <thread>
 
+#if defined(__linux__)
+#include <pthread.h>
+#include <signal.h>
+#endif
+
 #include "hsmsg/platform/cache_line.hpp"
 #include "hsmsg/platform/clock.hpp"
 #include "hsmsg/platform/cpu_relax.hpp"
@@ -89,5 +94,38 @@ HSMSG_TEST(wait_on_wakes_promptly) {
   HSMSG_CHECK_EQ(v.load(), 1u);
   HSMSG_CHECK(dt < 2s);
 }
+
+#if defined(__linux__)
+// A signal interrupting FUTEX_WAIT (EINTR) must not cut the wait short.
+HSMSG_TEST(wait_on_survives_signal_interruption) {
+  struct sigaction sa {};
+  sa.sa_handler = [](int) {};
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = 0;  // no SA_RESTART: futex returns EINTR
+  struct sigaction old {};
+  HSMSG_CHECK_EQ(sigaction(SIGUSR1, &sa, &old), 0);
+
+  std::atomic<std::uint32_t> v{0};
+  std::atomic<bool> started{false}, done{false};
+  std::chrono::nanoseconds dt{};
+  std::thread waiter([&] {
+    started.store(true);
+    const auto t0 = std::chrono::steady_clock::now();
+    plat::wait_on(v, 0, 100ms);
+    dt = std::chrono::steady_clock::now() - t0;
+    done.store(true);
+  });
+  while (!started.load()) std::this_thread::yield();
+  // Keep signalling until the waiter returns, so some signals land in the futex wait.
+  while (!done.load()) {
+    pthread_kill(waiter.native_handle(), SIGUSR1);
+    std::this_thread::sleep_for(1ms);
+  }
+  waiter.join();
+  sigaction(SIGUSR1, &old, nullptr);
+  HSMSG_CHECK(dt >= 95ms);
+  HSMSG_CHECK(dt < 2s);
+}
+#endif
 
 HSMSG_TEST_MAIN()
