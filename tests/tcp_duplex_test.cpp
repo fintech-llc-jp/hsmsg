@@ -246,8 +246,12 @@ HSMSG_TEST(large_burst_with_slow_reader_delivered_in_order) {
   constexpr std::uint64_t N = 120000;  // 120k * 56 B = 6.7 MB >> socket buffers
   std::uint64_t next = 0;
   bool in_order = true;
+  // The reader does not start until the sender has seen a full send (it
+  // must: 6.7 MB cannot fit in socket buffers + 64 KiB tx), so the
+  // backpressure path is exercised deterministically -- no sleep race.
+  std::atomic<bool> saw_full{false};
   std::thread reader([&] {
-    std::this_thread::sleep_for(150ms);  // let the sender hit EAGAIN
+    (void)spin_until([&] { return saw_full.load(std::memory_order_acquire); }, 20s);
     const auto deadline = Clock::now() + 20s;
     while (next < N && Clock::now() < deadline) {
       srv.poll(overloaded{[](const Ping&) {}, [&](const Data& d) {
@@ -259,8 +263,10 @@ HSMSG_TEST(large_burst_with_slow_reader_delivered_in_order) {
   });
   const auto deadline = Clock::now() + 20s;
   for (std::uint64_t i = 0; i < N && Clock::now() < deadline; ++i) {
-    while (!cli.send<Data>([&](Data& d) { d.seq = i; }) && Clock::now() < deadline)
+    while (!cli.send<Data>([&](Data& d) { d.seq = i; }) && Clock::now() < deadline) {
+      saw_full.store(true, std::memory_order_release);
       std::this_thread::yield();
+    }
   }
   while (cli.transport().pending_tx_bytes() > 0 && Clock::now() < deadline) {
     cli.transport().flush();
@@ -269,6 +275,7 @@ HSMSG_TEST(large_burst_with_slow_reader_delivered_in_order) {
   reader.join();
   HSMSG_CHECK_EQ(next, N);
   HSMSG_CHECK(in_order);
+  HSMSG_CHECK(saw_full.load());
   HSMSG_CHECK(cli.stats().send_full > 0);  // backpressure path was exercised
   HSMSG_CHECK_EQ(cli.stats().sent, N);
 }
