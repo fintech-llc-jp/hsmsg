@@ -124,3 +124,7 @@ changed within `timeout`. Nothing beats implicitly: each side must call
 - TCP accept is one-shot: a server accepts a single connection.
 - The ring consumer validates record headers read from shared memory; a corrupt
   header makes `peek()` return empty forever (`ShmDuplex::rx_broken()`).
+
+## License
+
+Apache-2.0, see `LICENSE` and `NOTICE`.
