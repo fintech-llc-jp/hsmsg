@@ -299,48 +299,113 @@ HSMSG_TEST(policy_block_waits_for_consumer_and_times_out) {
   }
 }
 
-HSMSG_TEST(policy_drop_oldest_keeps_newest) {
+// Deterministic, single thread: an idle consumer makes DropOldest (drop_wait
+// = 0) request ONE drop and return nullptr at once (the newest message is
+// lost); when the consumer next peeks it applies the drop, and the next send
+// fits without dropping anything else.
+HSMSG_TEST(policy_drop_oldest_idle_consumer_returns_nullptr_fast) {
   NameGuard g;
-  ShmDuplex s = ShmDuplex::create(g.name, kSchema, kVer, 256, FullPolicy::Fail);
+  ShmDuplex s = ShmDuplex::create(g.name, kSchema, kVer, 256, FullPolicy::DropOldest);
   ShmDuplex c = ShmDuplex::attach(g.name, kSchema, kVer);
+  HSMSG_CHECK(s.options().drop_wait == std::chrono::nanoseconds(0));  // default
   std::uint64_t n = 0;
-  while (send(s, n)) ++n;  // seqs 0..15 fill the ring
+  while (n < 16 && send(s, n)) ++n;  // seqs 0..15 fill the ring, no drops
   HSMSG_CHECK_EQ(n, 16u);
-  s.set_full_policy(FullPolicy::DropOldest);
-  s.set_block_timeout(2s);
-  // The producer thread forces one drop and waits for the consumer to react.
-  // Ring contract: the drop is applied at the consumer's next peek() while it
-  // holds NO record, so this (consumer) thread stays idle until the producer
-  // has had ample time to publish the drop request, then peeks.
-  std::atomic<bool> ok{false};
-  std::thread prod([&] { ok = send(s, n); });  // seq 16: exactly one drop
-  std::this_thread::sleep_for(100ms);
+  HSMSG_CHECK_EQ(s.drops(), 0u);
+  for (int k = 0; k < 5; ++k) {  // repeated sends: still only ONE drop requested
+    const auto t0 = std::chrono::steady_clock::now();
+    HSMSG_CHECK(s.try_claim(kRec) == nullptr);
+    HSMSG_CHECK(std::chrono::steady_clock::now() - t0 < 100ms);
+  }
+  HSMSG_CHECK_EQ(s.drops(), 1u);
+  std::uint64_t v = 0;
+  HSMSG_CHECK(recv(c, v, 1s));  // applies the drop: seq 0 is gone
+  HSMSG_CHECK_EQ(v, 1u);
+  HSMSG_CHECK(send(s, 16));     // room now (seq 1 released), no new drop
+  HSMSG_CHECK_EQ(s.drops(), 1u);
   std::vector<std::uint64_t> got;
-  std::uint64_t v;
-  while (recv(c, v, 50ms)) got.push_back(v);  // first peek applies the drop
-  prod.join();
-  HSMSG_CHECK(ok.load());
-  // The producer committed seq 16 after the consumer's first peek; drain again.
-  while (recv(c, v, 50ms)) got.push_back(v);
-  // seq 0 was dropped; 1..16 remain.
-  HSMSG_CHECK_EQ(got.size(), 16u);
-  if (got.size() == 16) {
-    HSMSG_CHECK_EQ(got.front(), 1u);
+  while (recv(c, v, 20ms)) got.push_back(v);
+  HSMSG_CHECK_EQ(got.size(), 15u);  // 2..16
+  if (got.size() == 15) {
+    HSMSG_CHECK_EQ(got.front(), 2u);
     HSMSG_CHECK_EQ(got.back(), 16u);
     for (std::size_t i = 1; i < got.size(); ++i) HSMSG_CHECK_EQ(got[i], got[i - 1] + 1);
   }
 }
 
-HSMSG_TEST(policy_drop_oldest_without_consumer_is_bounded) {
+// A dead (never attached / never peeking) consumer: bounded by drop_wait,
+// not by block_timeout.
+HSMSG_TEST(policy_drop_oldest_dead_consumer_bounded_by_drop_wait) {
   NameGuard g;
-  ShmDuplex s = ShmDuplex::create(g.name, kSchema, kVer, 256, FullPolicy::Fail);
+  ShmDuplex s = ShmDuplex::create(g.name, kSchema, kVer, 256, FullPolicy::DropOldest,
+                                  ShmOptions{.block_timeout = 10s, .drop_wait = 20ms});
   std::uint64_t n = 0;
-  while (send(s, n)) ++n;
-  s.set_full_policy(FullPolicy::DropOldest);
-  s.set_block_timeout(30ms);
+  while (n < 16 && send(s, n)) ++n;
+  HSMSG_CHECK_EQ(n, 16u);
   const auto t0 = std::chrono::steady_clock::now();
-  HSMSG_CHECK(s.try_claim(kRec) == nullptr);  // consumer never reacts
-  HSMSG_CHECK(std::chrono::steady_clock::now() - t0 < 2s);
+  HSMSG_CHECK(s.try_claim(kRec) == nullptr);
+  const auto el = std::chrono::steady_clock::now() - t0;
+  HSMSG_CHECK(el >= 20ms);
+  HSMSG_CHECK(el < 2s);
+}
+
+// Live (slow) consumer + small drop_wait: every send succeeds, order is kept,
+// the newest record always arrives, and losses never exceed drop requests.
+HSMSG_TEST(policy_drop_oldest_live_consumer_keeps_newest) {
+  constexpr std::uint64_t N = 20'000;
+  NameGuard g;
+  ShmDuplex s = ShmDuplex::create(g.name, kSchema, kVer, 256, FullPolicy::DropOldest,
+                                  ShmOptions{.drop_wait = 5s});
+  ShmDuplex c = ShmDuplex::attach(g.name, kSchema, kVer);
+  std::atomic<bool> done{false};
+  std::uint64_t failed_sends = 0;
+  std::thread prod([&] {
+    for (std::uint64_t i = 0; i < N; ++i)
+      if (!send(s, i)) ++failed_sends;
+    done.store(true, std::memory_order_release);
+  });
+  std::vector<std::uint64_t> got;
+  got.reserve(N);
+  volatile std::uint32_t sink = 0;
+  for (;;) {
+    auto r = c.peek();
+    if (r.empty()) {
+      if (done.load(std::memory_order_acquire) && c.peek().empty()) break;
+      continue;
+    }
+    std::uint64_t v;
+    std::memcpy(&v, r.data() + 8, 8);
+    got.push_back(v);
+    c.release();
+    for (int k = 0; k < 200; ++k) sink = sink + 1;  // slow consumer
+  }
+  prod.join();
+  HSMSG_CHECK_EQ(failed_sends, 0u);
+  HSMSG_CHECK(!got.empty());
+  if (!got.empty()) HSMSG_CHECK_EQ(got.back(), N - 1);
+  bool ordered = true;
+  for (std::size_t i = 1; i < got.size(); ++i)
+    if (got[i] <= got[i - 1]) ordered = false;
+  HSMSG_CHECK(ordered);
+  HSMSG_CHECK(N - got.size() <= s.drops());
+}
+
+HSMSG_TEST(options_are_applied_and_settable) {
+  NameGuard g;
+  ShmDuplex s = ShmDuplex::create(g.name, kSchema, kVer, 256, FullPolicy::Fail,
+                                  ShmOptions{.block_timeout = 3ms, .drop_wait = 4ms});
+  ShmDuplex c = ShmDuplex::attach(g.name, kSchema, kVer, 1s, FullPolicy::DropOldest,
+                                  ShmOptions{.block_timeout = 5ms, .drop_wait = 6ms});
+  HSMSG_CHECK(s.full_policy() == FullPolicy::Fail);
+  HSMSG_CHECK(s.options().block_timeout == 3ms);
+  HSMSG_CHECK(s.options().drop_wait == 4ms);
+  HSMSG_CHECK(c.full_policy() == FullPolicy::DropOldest);
+  HSMSG_CHECK(c.options().block_timeout == 5ms);
+  HSMSG_CHECK(c.options().drop_wait == 6ms);
+  s.set_drop_wait(7ms);
+  s.set_block_timeout(8ms);
+  HSMSG_CHECK(s.options().drop_wait == 7ms);
+  HSMSG_CHECK(s.options().block_timeout == 8ms);
 }
 
 HSMSG_TEST(move_only_and_usable_after_move) {
@@ -354,6 +419,38 @@ HSMSG_TEST(move_only_and_usable_after_move) {
   HSMSG_CHECK(send(b, 5));
   HSMSG_CHECK(recv(c, v, 1s));
   HSMSG_CHECK_EQ(v, 5u);
+}
+
+HSMSG_TEST(moved_from_is_inert) {
+  NameGuard g;
+  ShmDuplex a = ShmDuplex::create(g.name, kSchema, kVer, 256);
+  ShmDuplex b = std::move(a);
+  // Moved-from: defined no-op / false / empty, no UB (ASan/UBSan builds check).
+  a.beat();  // NOLINT(bugprone-use-after-move)
+  HSMSG_CHECK(!a.is_connected(1s));
+  HSMSG_CHECK(a.try_claim(kRec) == nullptr);
+  HSMSG_CHECK(a.peek().empty());
+  a.release();
+  // Move-assign into an object that owns another segment: old one is dropped.
+  NameGuard g2;
+  ShmDuplex d = ShmDuplex::create(g2.name, kSchema, kVer, 256);
+  d = std::move(b);
+  b.beat();  // NOLINT(bugprone-use-after-move)
+  HSMSG_CHECK(!b.is_connected(1s));
+  HSMSG_CHECK(throws([&] { (void)ShmDuplex::attach(g2.name, kSchema, kVer, 20ms); }));
+  ShmDuplex c = ShmDuplex::attach(g.name, kSchema, kVer);
+  d.beat();
+  HSMSG_CHECK(c.is_connected(1s));
+  std::uint64_t v = 0;
+  HSMSG_CHECK(send(d, 9));
+  HSMSG_CHECK(recv(c, v, 1s));
+  HSMSG_CHECK_EQ(v, 9u);
+  // Self-move-assignment leaves the object usable.
+  ShmDuplex& dr = d;
+  d = std::move(dr);
+  HSMSG_CHECK(send(d, 10));
+  HSMSG_CHECK(recv(c, v, 1s));
+  HSMSG_CHECK_EQ(v, 10u);
 }
 
 HSMSG_TEST_MAIN()

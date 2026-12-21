@@ -41,7 +41,7 @@ class SpscRing {
   static constexpr std::size_t min_capacity = 64;
   static constexpr std::size_t max_capacity = std::size_t{1} << 32;  // len is u32
 
-  enum class DropResult { Dropped, Pending, Empty };
+  enum class DropResult { Dropped, Pending, Empty, NotFull };
 
   static constexpr std::size_t required_bytes(std::size_t capacity_pow2) noexcept {
     return sizeof(Control) + capacity_pow2;
@@ -59,9 +59,8 @@ class SpscRing {
     c->head.store(0, std::memory_order_relaxed);
     c->tail.store(0, std::memory_order_relaxed);
     c->skip_to.store(0, std::memory_order_relaxed);
-    // Publish capacity & zeroed state to a later attach() on another thread
-    // (callers hand over the memory through their own synchronisation).
-    std::atomic_thread_fence(std::memory_order_release);
+    // No fence here: the caller publishes the memory to the consumer through
+    // its own release/acquire hand-over (ShmDuplex: header magic).
     return bind(mem);
   }
 
@@ -84,9 +83,7 @@ class SpscRing {
   std::byte* try_claim(std::size_t total_len) noexcept {
     if (total_len < header_size || total_len > cap_ / 2) return nullptr;
     const std::uint64_t size = align8(total_len);
-    const std::size_t off = static_cast<std::size_t>(head_ & mask_);
-    const std::uint64_t to_end = cap_ - off;
-    const std::uint64_t pad = to_end < size ? to_end : 0;
+    const std::uint64_t pad = pad_for(size);
     const std::uint64_t needed = pad + size;
     if (cap_ - (head_ - cached_tail_) < needed) {
       // Looks full: re-read the consumer's tail.
@@ -94,6 +91,7 @@ class SpscRing {
       if (cap_ - (head_ - cached_tail_) < needed) return nullptr;
     }
     if (pad != 0) {
+      const std::size_t off = static_cast<std::size_t>(head_ & mask_);
       write_hdr(off, static_cast<std::uint32_t>(pad), padding_type);
       head_ += pad;
     }
@@ -110,27 +108,41 @@ class SpscRing {
     ctrl_->head.store(head_, std::memory_order_release);
   }
 
-  // DropOldest support. Drops the oldest committed, unconsumed record (plus any
-  // padding in front of it) by PUBLISHING `skip_to`; the consumer applies it at
-  // its next peek() and only then advances tail, so the space becomes
-  // claimable after that peek() (memory the consumer may be reading is never
-  // reused). Records are committed-and-immutable until the consumer passes
-  // them, so reading their len here is safe.
-  //   Dropped: one record was dropped; retry try_claim (it may still fail until
-  //            the consumer reacts).
-  //   Pending: a previous drop has not been applied by the consumer yet; NOTHING
-  //            was dropped. Retry try_claim, do not drop more.
-  //   Empty:   no committed record to drop (the claim can never succeed by
-  //            dropping, e.g. a record held by the consumer fills the ring).
-  // Intended loop (bound the retries as appropriate):
+  // DropOldest support, for a producer whose try_claim(total_len) failed.
+  // Re-reads the consumer's tail ONCE and, using that single observation:
+  //   NotFull: total_len now fits (the consumer made room since the failed
+  //            claim); NOTHING was dropped. Retry try_claim -- it succeeds.
+  //   Pending: a previous drop has not been applied by the consumer yet;
+  //            NOTHING was dropped. Retry try_claim, do not drop more.
+  //   Dropped: the ring is full in this observation, so the oldest committed,
+  //            unconsumed record (plus any padding in front of it) is dropped
+  //            by PUBLISHING `skip_to`. The consumer applies it at its next
+  //            peek() and only then advances tail, so the space becomes
+  //            claimable after that peek() (memory the consumer may be reading
+  //            is never reused). try_claim may still fail until then.
+  //   Empty:   no committed record to drop.
+  // Records are committed-and-immutable until the consumer passes them, so
+  // reading their len here is safe.
+  //
+  // Because a record is dropped only while the ring is observed full AND no
+  // earlier drop is outstanding, a full-ring event costs at most one old
+  // record when all records need the same ring space (variable sizes may need
+  // more than one drop to fit a larger record). Intended loop (bound it):
   //   while (!(p = try_claim(n))) {
-  //     if (drop_oldest() == DropResult::Empty) fail();
-  //     platform::cpu_relax();   // Dropped or Pending: wait for the consumer
+  //     if (drop_oldest(n) == DropResult::Empty) fail();
+  //     platform::cpu_relax();   // Pending/Dropped: wait for the consumer
   //   }
-  // One full-ring event therefore costs at most one old record.
-  DropResult drop_oldest() noexcept {
+  // An invalid total_len (e.g. 0) skips the NotFull check: drop
+  // unconditionally (unless Pending/Empty).
+  // The consumer only applies a drop while holding NO peeked record; only the
+  // consumer advances tail, so an idle consumer never frees space.
+  DropResult drop_oldest(std::size_t total_len) noexcept {
     std::uint64_t pos = ctrl_->tail.load(std::memory_order_acquire);
     cached_tail_ = pos;
+    if (total_len >= header_size && total_len <= cap_ / 2) {
+      const std::uint64_t size = align8(total_len);
+      if (cap_ - (head_ - pos) >= pad_for(size) + size) return DropResult::NotFull;
+    }
     if (last_skip_ > pos) return DropResult::Pending;
     for (;;) {
       if (pos >= head_) return DropResult::Empty;  // head_ is our own value
@@ -152,8 +164,16 @@ class SpscRing {
   // bytes), or an empty span. Wrap padding is skipped transparently, and a
   // pending drop_oldest() request is applied here. Calling peek() again before
   // release() returns the same record.
+  //
+  // Record headers come from (possibly shared) memory and are validated: a
+  // record must have 8 <= len <= capacity/2 and fit in the bytes up to the end
+  // of the ring; padding must have len >= 8 and run exactly to the ring end
+  // (where try_claim() writes it). On a violation the ring is marked
+  // broken(): peek() returns an empty span from then on and never reads out of
+  // bounds or loops.
   std::span<const std::byte> peek() noexcept {
     if (peeked_ != 0) return {data_ + (tail_ & mask_), cur_len_};
+    if (broken_) return {};
     const std::uint64_t skip = ctrl_->skip_to.load(std::memory_order_acquire);
     bool moved = false;
     if (skip > tail_) {
@@ -166,15 +186,21 @@ class SpscRing {
         cached_head_ = ctrl_->head.load(std::memory_order_acquire);
         if (tail_ >= cached_head_) break;
       }
-      const std::byte* r = data_ + (tail_ & mask_);
+      const std::size_t off = static_cast<std::size_t>(tail_ & mask_);
+      const std::uint64_t to_end = cap_ - off;
+      const std::byte* r = data_ + off;
       std::uint32_t len, type;
       std::memcpy(&len, r, 4);
       std::memcpy(&type, r + 4, 4);
       if (type == padding_type) {
+        // Padding always runs exactly to the end of the ring.
+        if (len < header_size || len != to_end) return mark_broken(moved);
         tail_ += len;
         moved = true;
         continue;
       }
+      if (len < header_size || len > cap_ / 2 || align8(len) > to_end)
+        return mark_broken(moved);
       if (moved) ctrl_->tail.store(tail_, std::memory_order_release);
       cur_len_ = len;
       peeked_ = align8(len);
@@ -193,6 +219,8 @@ class SpscRing {
   }
 
   std::size_t capacity() const noexcept { return cap_; }
+  // Consumer side: true once peek() met a corrupt record header.
+  bool broken() const noexcept { return broken_; }
 
  private:
   struct Control {
@@ -208,6 +236,18 @@ class SpscRing {
     return (n + 7) & ~std::uint64_t{7};
   }
 
+  // Padding needed before a record of aligned `size` at the current head.
+  std::uint64_t pad_for(std::uint64_t size) const noexcept {
+    const std::uint64_t to_end = cap_ - (head_ & mask_);
+    return to_end < size ? to_end : 0;
+  }
+
+  std::span<const std::byte> mark_broken(bool moved) noexcept {
+    broken_ = true;
+    if (moved) ctrl_->tail.store(tail_, std::memory_order_release);
+    return {};
+  }
+
   bool bind(void* mem) noexcept {
     ctrl_ = static_cast<Control*>(mem);
     data_ = static_cast<std::byte*>(mem) + sizeof(Control);
@@ -217,6 +257,7 @@ class SpscRing {
     tail_ = cached_tail_ = ctrl_->tail.load(std::memory_order_acquire);
     last_skip_ = ctrl_->skip_to.load(std::memory_order_acquire);
     peeked_ = 0;
+    broken_ = false;
     return true;
   }
 
@@ -239,6 +280,7 @@ class SpscRing {
   std::uint64_t cached_head_ = 0;
   std::uint64_t peeked_ = 0;
   std::uint32_t cur_len_ = 0;
+  bool broken_ = false;
 };
 
 }  // namespace hsmsg::ring

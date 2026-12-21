@@ -14,11 +14,27 @@
 // std::system_error; protocol problems (magic, schema, corrupt header, attach
 // timeout waiting for magic) -> std::runtime_error.
 //
-// DropOldest: drops at most one record per full event, then waits (bounded by
-// block_timeout) for the consumer to apply it. The consumer applies a drop at
-// its next peek() while holding NO record (i.e. after release()); a consumer
-// that sits on a peeked record, or never peeks, makes try_claim() return
-// nullptr after the timeout.
+// Full-ring policies (FullPolicy, per object; see also ShmOptions):
+//   Block:      spin until space, bounded by block_timeout (default 1 s), then
+//               nullptr. Busy-spins (no futex/sleep).
+//   Fail:       nullptr immediately.
+//   DropOldest: request that the oldest unread record be dropped (at most one
+//               per full-ring event, and only while the ring is observed full),
+//               then retry the claim for at most drop_wait (default 0), then
+//               nullptr. Only the CONSUMER advances tail: it applies a drop at
+//               its next peek() while holding NO record (i.e. after
+//               release()). Consequently, with an idle or dead consumer, or one
+//               that sits on a peeked record, DropOldest returns nullptr and the
+//               NEWEST message is lost (the drop request stays pending and is
+//               applied once the consumer peeks again). With drop_wait = 0 and
+//               a live consumer, the send that hits the full ring may still
+//               return nullptr; give drop_wait a small budget (e.g. a few
+//               microseconds to milliseconds) to let a live consumer react.
+//               A producer-side tail CAS that drops without the consumer is a
+//               planned M1 improvement.
+//
+// Heartbeat: is_connected() only sees the peer as alive if the peer calls
+// beat() periodically (nothing calls it implicitly).
 //
 // Roles per object: ONE thread produces (try_claim/commit) and ONE thread
 // consumes (peek/release); beat()/is_connected() may be called from any single
@@ -34,6 +50,7 @@
 #include <string_view>
 #include <thread>
 #include <new>
+#include <utility>
 
 #include "hsmsg/platform/cpu_relax.hpp"
 #include "hsmsg/ring/spsc_ring.hpp"
@@ -44,7 +61,13 @@ namespace hsmsg::shm {
 enum class FullPolicy {
   Block,       // spin until space or block_timeout, then nullptr
   Fail,        // nullptr immediately
-  DropOldest,  // drop (at most one) oldest record per full event, then retry
+  DropOldest,  // request one oldest-record drop, retry up to drop_wait, then nullptr
+};
+
+// Tuning for the full-ring policies (the policy itself is a separate argument).
+struct ShmOptions {
+  std::chrono::nanoseconds block_timeout = std::chrono::seconds(1);  // Block
+  std::chrono::nanoseconds drop_wait = std::chrono::nanoseconds(0);  // DropOldest
 };
 
 inline constexpr std::uint64_t shm_magic = 0x48534D5347304D31ull;  // "HSMSG0M1"
@@ -70,7 +93,7 @@ class ShmDuplex {
   // Server side. ring_capacity: power of two in [64, 2^32].
   static ShmDuplex create(std::string_view name, std::uint32_t schema_id,
                           std::uint32_t schema_version, std::size_t ring_capacity,
-                          FullPolicy policy = FullPolicy::Block) {
+                          FullPolicy policy = FullPolicy::Block, ShmOptions opts = {}) {
     if (!std::has_single_bit(ring_capacity) ||
         ring_capacity < ring::SpscRing::min_capacity ||
         ring_capacity > ring::SpscRing::max_capacity)
@@ -91,6 +114,7 @@ class ShmDuplex {
       throw std::runtime_error("ring init failed");
     d.own_ = 0;
     d.policy_ = policy;
+    d.opts_ = opts;
     d.hdr_->magic.store(shm_magic, std::memory_order_release);  // publish last
     return d;
   }
@@ -100,7 +124,7 @@ class ShmDuplex {
   static ShmDuplex attach(std::string_view name, std::uint32_t schema_id,
                           std::uint32_t schema_version,
                           std::chrono::nanoseconds timeout = std::chrono::seconds(1),
-                          FullPolicy policy = FullPolicy::Block) {
+                          FullPolicy policy = FullPolicy::Block, ShmOptions opts = {}) {
     const auto deadline = Clock::now() + timeout;
     ShmDuplex d;
     d.seg_ = ShmSegment::open(name, timeout);
@@ -128,13 +152,23 @@ class ShmDuplex {
       throw std::runtime_error("ring attach failed");
     d.own_ = 1;
     d.policy_ = policy;
+    d.opts_ = opts;
     return d;
   }
 
   ShmDuplex(const ShmDuplex&) = delete;
   ShmDuplex& operator=(const ShmDuplex&) = delete;
-  ShmDuplex(ShmDuplex&&) noexcept = default;
-  ShmDuplex& operator=(ShmDuplex&&) noexcept = default;
+  // A moved-from ShmDuplex is inert: beat() is a no-op, is_connected() returns
+  // false, try_claim()/peek() return nullptr/empty; it may be destroyed or
+  // assigned to.
+  ShmDuplex(ShmDuplex&& o) noexcept { steal(o); }
+  ShmDuplex& operator=(ShmDuplex&& o) noexcept {
+    if (this != &o) {
+      seg_ = ShmSegment();  // unmap (and unlink, if server) our old segment first
+      steal(o);
+    }
+    return *this;
+  }
   ~ShmDuplex() = default;  // ShmSegment unmaps; owner (server) also unlinks
 
   // ---- transport ---------------------------------------------------------
@@ -142,13 +176,14 @@ class ShmDuplex {
   // n = TOTAL record length incl. the 8-byte header (ring writes len; caller
   // writes type at offset 4). nullptr = full / failed per policy / bad size.
   std::byte* try_claim(std::size_t n) noexcept {
+    if (!hdr_) return nullptr;
     if (std::byte* p = tx_.try_claim(n)) return p;
     if (n < ring::SpscRing::header_size || n > tx_.capacity() / 2) return nullptr;
     switch (policy_) {
       case FullPolicy::Fail:
         return nullptr;
       case FullPolicy::Block: {
-        const auto deadline = Clock::now() + block_timeout_;
+        const auto deadline = Clock::now() + opts_.block_timeout;
         for (unsigned spins = 1;; ++spins) {
           platform::cpu_relax();
           if (std::byte* p = tx_.try_claim(n)) return p;
@@ -156,43 +191,54 @@ class ShmDuplex {
         }
       }
       case FullPolicy::DropOldest: {
-        // The consumer applies a drop at its next peek(): wait for it, bounded
-        // by block_timeout. Empty = nothing droppable (consumer holds the
-        // space): bounded number of retries, then fail.
-        const auto deadline = Clock::now() + block_timeout_;
-        unsigned empty_retries = 0;
-        for (unsigned spins = 1;; ++spins) {
-          if (tx_.drop_oldest() == ring::SpscRing::DropResult::Empty &&
-              ++empty_retries > max_empty_retries)
-            return nullptr;
-          platform::cpu_relax();
+        // drop_oldest(n) drops only while the ring is observed full and no
+        // earlier drop is outstanding (see SpscRing), so retrying it is safe:
+        // at most one record per full-ring event for same-size records.
+        const auto deadline = Clock::now() + opts_.drop_wait;
+        for (unsigned spins = 0;; ++spins) {
+          if (tx_.drop_oldest(n) == ring::SpscRing::DropResult::Dropped) ++drops_;
           if (std::byte* p = tx_.try_claim(n)) return p;
-          if ((spins & 0xFF) == 0 && Clock::now() >= deadline) return nullptr;
+          if ((spins & 0x3F) == 0 && Clock::now() >= deadline) return nullptr;
+          platform::cpu_relax();
         }
       }
     }
     return nullptr;
   }
   void commit() noexcept { tx_.commit(); }
-  std::span<const std::byte> peek() noexcept { return rx_.peek(); }
+  std::span<const std::byte> peek() noexcept {
+    if (!hdr_) return {};
+    return rx_.peek();
+  }
   void release() noexcept { rx_.release(); }
 
   // ---- policy ------------------------------------------------------------
 
   void set_full_policy(FullPolicy p) noexcept { policy_ = p; }
   FullPolicy full_policy() const noexcept { return policy_; }
-  // Bound for Block (and the wait inside DropOldest). Default 1 s.
-  void set_block_timeout(std::chrono::nanoseconds t) noexcept { block_timeout_ = t; }
+  // Bound for Block. Default 1 s.
+  void set_block_timeout(std::chrono::nanoseconds t) noexcept { opts_.block_timeout = t; }
+  // Bound for DropOldest's retry after requesting a drop. Default 0.
+  void set_drop_wait(std::chrono::nanoseconds t) noexcept { opts_.drop_wait = t; }
+  const ShmOptions& options() const noexcept { return opts_; }
+  // Producer side: number of drop requests issued by DropOldest (read from
+  // the producer thread, or after joining it).
+  std::uint64_t drops() const noexcept { return drops_; }
+  // Consumer side: true once a corrupt record header was seen in the rx ring
+  // (peek() then returns empty forever).
+  bool rx_broken() const noexcept { return rx_.broken(); }
 
   // ---- heartbeat ---------------------------------------------------------
 
   void beat() noexcept {
+    if (!hdr_) return;
     hdr_->heartbeat[own_].v.fetch_add(1, std::memory_order_release);
   }
 
   // True iff the PEER's heartbeat changed within `timeout` (monotonic clock).
   // The first call only establishes the baseline and returns true.
   bool is_connected(std::chrono::nanoseconds timeout) noexcept {
+    if (!hdr_) return false;
     const auto now = Clock::now();
     const std::uint64_t v =
         hdr_->heartbeat[1 - own_].v.load(std::memory_order_acquire);
@@ -216,7 +262,21 @@ class ShmDuplex {
  private:
   ShmDuplex() = default;
 
-  static constexpr unsigned max_empty_retries = 1000;
+  void steal(ShmDuplex& o) noexcept {
+    seg_ = std::move(o.seg_);
+    hdr_ = std::exchange(o.hdr_, nullptr);
+    tx_ = o.tx_;
+    rx_ = o.rx_;
+    o.tx_ = ring::SpscRing{};  // unbound; never touched while hdr_ == nullptr
+    o.rx_ = ring::SpscRing{};
+    own_ = o.own_;
+    policy_ = o.policy_;
+    opts_ = o.opts_;
+    drops_ = o.drops_;
+    seen_init_ = o.seen_init_;
+    last_seen_ = o.last_seen_;
+    last_change_ = o.last_change_;
+  }
 
   static constexpr std::size_t round_up(std::size_t n) noexcept {
     return (n + shm_align - 1) & ~(shm_align - 1);
@@ -235,7 +295,8 @@ class ShmDuplex {
   ring::SpscRing rx_;
   int own_ = 0;
   FullPolicy policy_ = FullPolicy::Block;
-  std::chrono::nanoseconds block_timeout_ = std::chrono::seconds(1);
+  ShmOptions opts_{};
+  std::uint64_t drops_ = 0;
   bool seen_init_ = false;
   std::uint64_t last_seen_ = 0;
   Clock::time_point last_change_{};
