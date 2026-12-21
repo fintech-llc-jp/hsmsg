@@ -2,6 +2,10 @@
 #pragma once
 
 #include <cstdio>
+#include <sstream>
+#include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace hsmsg_test {
@@ -30,6 +34,40 @@ inline void fail(const char* file, int line, const char* msg) {
   ++failures();
 }
 
+template <class T>
+std::string to_str(const T& v) {
+  if constexpr (std::is_enum_v<T>) {
+    return std::to_string(static_cast<long long>(v));
+  } else if constexpr (std::is_integral_v<T> || std::is_floating_point_v<T> ||
+                       std::is_convertible_v<T, const char*>) {
+    std::ostringstream o;
+    if constexpr (std::is_same_v<T, bool>) o << (v ? "true" : "false");
+    else o << +v;
+    return o.str();
+  } else {
+    return "<unprintable>";
+  }
+}
+
+template <class A, class B>
+bool equal(const A& a, const B& b) {
+  if constexpr (std::is_integral_v<A> && std::is_integral_v<B> &&
+                !std::is_same_v<A, bool> && !std::is_same_v<B, bool>) {
+    return std::cmp_equal(a, b);
+  } else {
+    return a == b;
+  }
+}
+
+template <class A, class B>
+void check_eq(const char* file, int line, const char* sa, const char* sb,
+              const A& a, const B& b) {
+  if (equal(a, b)) return;
+  const std::string msg = std::string(sa) + " == " + sb + " (" + to_str(a) +
+                          " vs " + to_str(b) + ")";
+  fail(file, line, msg.c_str());
+}
+
 inline int run_all() {
   for (const Case& c : registry()) {
     const int before = failures();
@@ -53,11 +91,8 @@ inline int run_all() {
     if (!(expr)) ::hsmsg_test::fail(__FILE__, __LINE__, #expr);   \
   } while (0)
 
-#define HSMSG_CHECK_EQ(a, b)                                                   \
-  do {                                                                         \
-    if (!((a) == (b)))                                                         \
-      ::hsmsg_test::fail(__FILE__, __LINE__, #a " == " #b);                    \
-  } while (0)
+#define HSMSG_CHECK_EQ(a, b) \
+  ::hsmsg_test::check_eq(__FILE__, __LINE__, #a, #b, (a), (b))
 
 #define HSMSG_TEST_MAIN() \
   int main() { return ::hsmsg_test::run_all(); }

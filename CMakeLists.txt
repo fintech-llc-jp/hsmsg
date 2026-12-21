@@ -14,7 +14,8 @@ target_include_directories(hsmsg INTERFACE
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 target_compile_features(hsmsg INTERFACE cxx_std_20)
 
-# Later task: add the small static library from src/ here.
+add_subdirectory(src)
+target_link_libraries(hsmsg INTERFACE hsmsg_platform)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   enable_testing()
