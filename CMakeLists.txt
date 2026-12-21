@@ -1,0 +1,22 @@
+cmake_minimum_required(VERSION 3.25)
+project(hsmsg VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+add_compile_options(-Wall -Wextra -Wpedantic -Werror)
+
+add_library(hsmsg INTERFACE)
+add_library(hsmsg::hsmsg ALIAS hsmsg)
+target_include_directories(hsmsg INTERFACE
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+target_compile_features(hsmsg INTERFACE cxx_std_20)
+
+# Later task: add the small static library from src/ here.
+
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  enable_testing()
+  add_subdirectory(tests)
+endif()
